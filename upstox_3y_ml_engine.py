@@ -69,44 +69,23 @@ def _extract_isin_from_key(inst_key: str) -> str:
     return tail if re.match(r"^IN[A-Z0-9]{10}$", tail) else ""
 
 
-def _quarter_sort_key(filename: str) -> tuple[int, int, str]:
-    """Sorts files containing YYYYQn or YYYY-Qn chronologically."""
+def _parse_year_quarter(filename: str) -> tuple[int, int] | None:
+    """Parses (year, quarter) from filenames containing YYYYQn or YYYY-Qn."""
     m = re.search(r"(20\d{2})[-_]?Q([1-4])", filename, re.IGNORECASE)
-    if m:
-        return (int(m.group(1)), int(m.group(2)), filename)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def _quarter_sort_key(filename: str) -> tuple[int, int, str]:
+    yq = _parse_year_quarter(filename)
+    if yq:
+        return (yq[0], yq[1], filename)
     return (0, 0, filename)
 
 
-def resolve_active_csv_path() -> str:
-    """Resolves which CSV file should be used for this run."""
-    if EXPLICIT_UNIVERSE_CSV:
-        if not os.path.exists(EXPLICIT_UNIVERSE_CSV):
-            raise FileNotFoundError(f"Configured UNIVERSE_CSV_FILE not found: '{EXPLICIT_UNIVERSE_CSV}'")
-        return EXPLICIT_UNIVERSE_CSV
-
-    if os.path.isdir(QUARTER_DIR):
-        q_files = [
-            os.path.join(QUARTER_DIR, f)
-            for f in os.listdir(QUARTER_DIR)
-            if f.lower().endswith(".csv") and os.path.isfile(os.path.join(QUARTER_DIR, f))
-        ]
-        if q_files:
-            q_files.sort(key=lambda p: _quarter_sort_key(os.path.basename(p)))
-            return q_files[-1]
-
-    if os.path.exists(UPLOADED_UNIVERSE_CSV):
-        return UPLOADED_UNIVERSE_CSV
-
-    if os.path.exists(LEGACY_UNIVERSE_CSV):
-        return LEGACY_UNIVERSE_CSV
-
-    raise FileNotFoundError(
-        "No universe CSV found. Upload a CSV via index.html or place a CSV in data/universes/."
-    )
-
-
 def load_universe_from_csv(csv_path: str) -> dict[str, list[str]]:
-    """Loads symbols and/or ISINs from the chosen CSV file."""
+    """Loads symbols and/or ISINs from a CSV file."""
     df = pd.read_csv(csv_path, dtype=str)
     col_map = {c.strip().lower(): c for c in df.columns}
     sym_col = (
@@ -134,15 +113,12 @@ def load_universe_from_csv(csv_path: str) -> dict[str, list[str]]:
     if not symbols and not isins:
         raise ValueError(f"No Symbol or ISIN column found in '{csv_path}'. Columns: {list(df.columns)}")
 
-    print(
-        f"[Universe] Active CSV='{csv_path}' | Symbols={len(symbols)} | ISINs={len(isins)}"
-        + (f" | Sample ISINs={isins[:3]}" if isins else "")
-    )
+    print(f"[Universe] Loaded '{csv_path}' | Symbols={len(symbols)} | ISINs={len(isins)}")
     return {"symbols": symbols, "isins": isins}
 
 
-def map_upstox_equity_tokens(universe: dict[str, list[str]]) -> dict[str, str]:
-    """Maps symbols or ISINs from the CSV to NSE_EQ instrument_key values."""
+def download_nse_eq_master() -> pd.DataFrame:
+    """Downloads and normalizes the Upstox NSE equity master once."""
     print("[Instruments] Downloading Upstox NSE instrument master...")
     resp = requests.get(NSE_INSTRUMENTS_URL, timeout=30)
     resp.raise_for_status()
@@ -176,12 +152,15 @@ def map_upstox_equity_tokens(universe: dict[str, list[str]]) -> dict[str, str]:
     eq_df = eq_df[mask].copy()
     eq_df["_sym_clean"] = eq_df[symbol_col].map(_clean_code)
     eq_df["_key_clean"] = eq_df[key_col].map(_clean_code)
-
     if isin_master_col:
         eq_df["_isin_clean"] = eq_df[isin_master_col].map(_clean_code)
     else:
         eq_df["_isin_clean"] = eq_df["_key_clean"].map(_extract_isin_from_key)
+    return eq_df
 
+
+def map_universe_with_master(eq_df: pd.DataFrame, universe: dict[str, list[str]]) -> dict[str, str]:
+    """Maps a universe's symbols or ISINs to {symbol: instrument_key}."""
     mapping: dict[str, str] = {}
     target_syms = set(universe.get("symbols", []))
     target_isins = set(universe.get("isins", []))
@@ -199,14 +178,69 @@ def map_upstox_equity_tokens(universe: dict[str, list[str]]) -> dict[str, str]:
             if sym_name and r["_key_clean"] and sym_name not in mapping:
                 mapping[sym_name] = r["_key_clean"]
 
-    total_req = max(len(target_syms), len(target_isins))
-    print(f"[Instruments] Mapped {len(mapping)} / {total_req} symbols to Upstox instrument keys.")
-    if not mapping:
-        print(
-            f"[Instruments Debug] Master cols={list(idf.columns)} | "
-            f"Sample master ISINs={eq_df['_isin_clean'].dropna().head(3).tolist()}"
-        )
     return mapping
+
+
+def load_quarterly_universes(eq_df: pd.DataFrame) -> tuple[dict[tuple[int, int], set[str]], dict[str, str]]:
+    """Loads all data/universes/*YYYYQn*.csv files and returns ({(y,q): set_of_syms}, combined_token_map)."""
+    quarterly_syms: dict[tuple[int, int], set[str]] = {}
+    combined_tokens: dict[str, str] = {}
+
+    if os.path.isdir(QUARTER_DIR):
+        q_files = [
+            os.path.join(QUARTER_DIR, f)
+            for f in os.listdir(QUARTER_DIR)
+            if f.lower().endswith(".csv") and os.path.isfile(os.path.join(QUARTER_DIR, f))
+        ]
+        q_files.sort(key=lambda p: _quarter_sort_key(os.path.basename(p)))
+
+        for path in q_files:
+            yq = _parse_year_quarter(os.path.basename(path))
+            if not yq:
+                continue
+            uni = load_universe_from_csv(path)
+            tmap = map_universe_with_master(eq_df, uni)
+            quarterly_syms[yq] = set(tmap.keys())
+            combined_tokens.update(tmap)
+            print(f"[Quarterly Universe] {yq[0]}Q{yq[1]} -> {len(tmap)} mapped symbols ({os.path.basename(path)})")
+
+    fallback_csv = None
+    if EXPLICIT_UNIVERSE_CSV and os.path.exists(EXPLICIT_UNIVERSE_CSV):
+        fallback_csv = EXPLICIT_UNIVERSE_CSV
+    elif os.path.exists(UPLOADED_UNIVERSE_CSV):
+        fallback_csv = UPLOADED_UNIVERSE_CSV
+    elif os.path.exists(LEGACY_UNIVERSE_CSV):
+        fallback_csv = LEGACY_UNIVERSE_CSV
+
+    if fallback_csv:
+        fb_uni = load_universe_from_csv(fallback_csv)
+        fb_map = map_universe_with_master(eq_df, fb_uni)
+        combined_tokens.update(fb_map)
+        if not quarterly_syms:
+            quarterly_syms[(0, 0)] = set(fb_map.keys())
+
+    if not combined_tokens:
+        raise RuntimeError("No symbols mapped from any CSV file.")
+
+    print(f"[Instruments] Total unique symbols across active/quarterly CSVs: {len(combined_tokens)}")
+    return quarterly_syms, combined_tokens
+
+
+def get_allowed_syms_for_date(
+    dt: pd.Timestamp,
+    quarterly_syms: dict[tuple[int, int], set[str]],
+) -> set[str] | None:
+    """Returns the allowed small-cap symbol set for dt's (year, quarter), or most recent prior quarter."""
+    if not quarterly_syms:
+        return None
+    if list(quarterly_syms.keys()) == [(0, 0)]:
+        return quarterly_syms[(0, 0)]
+
+    target = (int(dt.year), int(dt.quarter))
+    eligible = [k for k in sorted(quarterly_syms.keys()) if k <= target]
+    if eligible:
+        return quarterly_syms[eligible[-1]]
+    return quarterly_syms[sorted(quarterly_syms.keys())[0]]
 
 
 def fetch_upstox_3y_candles(token_map: dict[str, str], access_token: str) -> dict[str, pd.DataFrame]:
@@ -464,10 +498,11 @@ def run_simulation(
     enriched: dict[str, pd.DataFrame],
     token_map: dict[str, str],
     regime_df: pd.DataFrame,
+    quarterly_syms: dict[tuple[int, int], set[str]] | None = None,
     use_ml_regime: bool = True,
     dispatch_orders: bool = False,
 ) -> dict:
-    """Runs full 3Y simulation either with ML Regime Overlay or as Pure Rule Baseline."""
+    """Runs full 3Y simulation with quarterly small-cap constituent switching at rebalance dates."""
     all_trading_days = sorted(list(regime_df.index))
     day_series = pd.Series(all_trading_days, index=all_trading_days)
     month_ends = set(day_series.groupby(day_series.index.to_period("M")).last().values)
@@ -566,7 +601,7 @@ def run_simulation(
                 "Reason": reason,
             })
 
-        # 2. Month-end rebalance
+        # 2. Month-end rebalance with quarterly constituent switching
         if is_rebalance_day:
             if use_ml_regime:
                 hist_train_df = pd.DataFrame(realized_month_rows) if realized_month_rows else pd.DataFrame()
@@ -585,11 +620,14 @@ def run_simulation(
                 current_prob = 1.0
                 current_scale = 1.0
 
+            allowed_syms = get_allowed_syms_for_date(dt, quarterly_syms or {})
             years_since_2023 = max(0, dt.year - 2023)
             adtv_cutoff = 30_000_000 * (1.18 ** years_since_2023)
 
             scored = []
             for sym, df in enriched.items():
+                if allowed_syms is not None and sym not in allowed_syms:
+                    continue
                 if dt not in df.index:
                     continue
                 row = df.loc[dt]
@@ -796,9 +834,8 @@ def save_and_export(ml_ledger: dict, base_ledger: dict) -> None:
 
 if __name__ == "__main__":
     t0 = time.time()
-    active_csv = resolve_active_csv_path()
-    universe = load_universe_from_csv(active_csv)
-    token_map = map_upstox_equity_tokens(universe)
+    eq_master = download_nse_eq_master()
+    quarterly_syms, token_map = load_quarterly_universes(eq_master)
     bars = fetch_upstox_3y_candles(token_map, UPSTOX_ACCESS_TOKEN)
     if not bars:
         raise RuntimeError("No candle DataFrames returned from Upstox. Stopping before feature build.")
@@ -806,8 +843,8 @@ if __name__ == "__main__":
     all_days = sorted(list(set().union(*(df.index for df in enriched.values()))))
     regime_df = build_regime_feature_table(enriched, all_days)
 
-    ml_ledger = run_simulation(enriched, token_map, regime_df, use_ml_regime=True, dispatch_orders=True)
-    base_ledger = run_simulation(enriched, token_map, regime_df, use_ml_regime=False, dispatch_orders=False)
+    ml_ledger = run_simulation(enriched, token_map, regime_df, quarterly_syms=quarterly_syms, use_ml_regime=True, dispatch_orders=True)
+    base_ledger = run_simulation(enriched, token_map, regime_df, quarterly_syms=quarterly_syms, use_ml_regime=False, dispatch_orders=False)
 
     save_and_export(ml_ledger, base_ledger)
     print(f"[Done] Completed in {time.time() - t0:.1f}s.")
