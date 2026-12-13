@@ -57,6 +57,10 @@ REPORT_DIR = "upstox_reports"
 os.makedirs(REPORT_DIR, exist_ok=True)
 
 
+def _clean_code(val: object) -> str:
+    return str(val).strip().strip('"').strip("'").upper()
+
+
 def _quarter_sort_key(filename: str) -> tuple[int, int, str]:
     """Sorts files containing YYYYQn or YYYY-Qn chronologically."""
     m = re.search(r"(20\d{2})[-_]?Q([1-4])", filename, re.IGNORECASE)
@@ -95,7 +99,7 @@ def resolve_active_csv_path() -> str:
 
 def load_universe_from_csv(csv_path: str) -> dict[str, list[str]]:
     """Loads symbols and/or ISINs from the chosen CSV file."""
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, dtype=str)
     col_map = {c.strip().lower(): c for c in df.columns}
     sym_col = (
         col_map.get("symbol")
@@ -103,19 +107,29 @@ def load_universe_from_csv(csv_path: str) -> dict[str, list[str]]:
         or col_map.get("trading_symbol")
         or col_map.get("ticker")
     )
-    isin_col = col_map.get("isin") or col_map.get("isin code") or col_map.get("isin_code")
+    isin_col = (
+        col_map.get("isin")
+        or col_map.get("isin code")
+        or col_map.get("isin_code")
+        or col_map.get("isin_number")
+    )
 
     symbols = []
     isins = []
     if sym_col:
-        symbols = [str(s).strip().upper() for s in df[sym_col].dropna().unique() if str(s).strip()]
+        symbols = [s for s in (_clean_code(v) for v in df[sym_col].dropna()) if s and s != "NAN"]
+        symbols = list(dict.fromkeys(symbols))
     if isin_col:
-        isins = [str(i).strip().upper() for i in df[isin_col].dropna().unique() if str(i).strip()]
+        isins = [i for i in (_clean_code(v) for v in df[isin_col].dropna()) if i and i != "NAN"]
+        isins = list(dict.fromkeys(isins))
 
     if not symbols and not isins:
         raise ValueError(f"No Symbol or ISIN column found in '{csv_path}'. Columns: {list(df.columns)}")
 
-    print(f"[Universe] Active CSV='{csv_path}' | Symbols={len(symbols)} | ISINs={len(isins)}")
+    print(
+        f"[Universe] Active CSV='{csv_path}' | Symbols={len(symbols)} | ISINs={len(isins)}"
+        + (f" | Sample ISINs={isins[:3]}" if isins else "")
+    )
     return {"symbols": symbols, "isins": isins}
 
 
@@ -125,61 +139,64 @@ def map_upstox_equity_tokens(universe: dict[str, list[str]]) -> dict[str, str]:
     resp = requests.get(NSE_INSTRUMENTS_URL, timeout=30)
     resp.raise_for_status()
     with gzip.GzipFile(fileobj=io.BytesIO(resp.content)) as gz:
-        idf = pd.read_csv(gz, low_memory=False)
+        idf = pd.read_csv(gz, dtype=str, low_memory=False)
 
-    cols_lower = {c.lower(): c for c in idf.columns}
+    cols_lower = {c.strip().lower(): c for c in idf.columns}
     seg_col = cols_lower.get("segment")
     exch_col = cols_lower.get("exchange")
     itype_col = cols_lower.get("instrument_type")
     symbol_col = cols_lower.get("tradingsymbol") or cols_lower.get("trading_symbol")
     key_col = cols_lower.get("instrument_key") or cols_lower.get("instrument_token")
-    isin_master_col = cols_lower.get("isin")
+    isin_master_col = (
+        cols_lower.get("isin")
+        or cols_lower.get("isin_code")
+        or cols_lower.get("isin_number")
+    )
 
     if not symbol_col or not key_col:
         raise KeyError(f"Missing symbol/key columns in NSE instruments CSV. Available: {list(idf.columns)}")
 
     eq_df = idf.copy()
     mask = pd.Series(True, index=eq_df.index)
-    if seg_col and itype_col:
-        mask = eq_df[seg_col].astype(str).str.upper().isin(["NSE_EQ", "NSE"]) & (
-            eq_df[itype_col].astype(str).str.upper().isin(["EQ", "EQUITY"])
-        )
-    elif seg_col:
-        mask = eq_df[seg_col].astype(str).str.upper().isin(["NSE_EQ", "NSE"])
-    elif exch_col and itype_col:
-        mask = eq_df[exch_col].astype(str).str.upper().isin(["NSE_EQ", "NSE"]) & (
-            eq_df[itype_col].astype(str).str.upper().isin(["EQ", "EQUITY"])
-        )
+    if seg_col:
+        mask = mask & eq_df[seg_col].map(_clean_code).isin(["NSE_EQ", "NSE"])
     elif exch_col:
-        mask = eq_df[exch_col].astype(str).str.upper().isin(["NSE_EQ", "NSE"])
+        mask = mask & eq_df[exch_col].map(_clean_code).isin(["NSE_EQ", "NSE"])
+    if itype_col:
+        mask = mask & eq_df[itype_col].map(_clean_code).isin(["EQ", "EQUITY"])
 
     eq_df = eq_df[mask].copy()
-    eq_df[symbol_col] = eq_df[symbol_col].astype(str).str.strip().str.upper()
+    eq_df["_sym_clean"] = eq_df[symbol_col].map(_clean_code)
+    eq_df["_key_clean"] = eq_df[key_col].map(_clean_code)
     if isin_master_col:
-        eq_df[isin_master_col] = eq_df[isin_master_col].astype(str).str.strip().str.upper()
+        eq_df["_isin_clean"] = eq_df[isin_master_col].map(_clean_code)
+    else:
+        eq_df["_isin_clean"] = ""
 
     mapping: dict[str, str] = {}
     target_syms = set(universe.get("symbols", []))
     target_isins = set(universe.get("isins", []))
 
     if target_syms:
-        sym_map = (
-            eq_df[eq_df[symbol_col].isin(target_syms)]
-            .drop_duplicates(subset=[symbol_col])
-            .set_index(symbol_col)[key_col]
-            .to_dict()
-        )
-        mapping.update(sym_map)
+        sym_sub = eq_df[eq_df["_sym_clean"].isin(target_syms)].drop_duplicates(subset=["_sym_clean"])
+        for _, r in sym_sub.iterrows():
+            if r["_sym_clean"] and r["_key_clean"]:
+                mapping[r["_sym_clean"]] = r["_key_clean"]
 
-    if target_isins and isin_master_col:
-        isin_rows = eq_df[eq_df[isin_master_col].isin(target_isins)].drop_duplicates(subset=[isin_master_col])
-        for _, r in isin_rows.iterrows():
-            sym_name = str(r[symbol_col]).strip().upper()
-            if sym_name and sym_name not in mapping:
-                mapping[sym_name] = str(r[key_col]).strip()
+    if target_isins:
+        isin_sub = eq_df[eq_df["_isin_clean"].isin(target_isins)].drop_duplicates(subset=["_isin_clean"])
+        for _, r in isin_sub.iterrows():
+            sym_name = r["_sym_clean"] or r["_isin_clean"]
+            if sym_name and r["_key_clean"] and sym_name not in mapping:
+                mapping[sym_name] = r["_key_clean"]
 
     total_req = max(len(target_syms), len(target_isins))
     print(f"[Instruments] Mapped {len(mapping)} / {total_req} symbols to Upstox instrument keys.")
+    if not mapping:
+        print(
+            f"[Instruments Debug] Master cols={list(idf.columns)} | "
+            f"Sample master ISINs={eq_df['_isin_clean'].dropna().head(3).tolist()}"
+        )
     return mapping
 
 
@@ -321,6 +338,11 @@ def build_regime_feature_table(
     all_trading_days: list[pd.Timestamp],
 ) -> pd.DataFrame:
     """Builds daily market-breadth, basket momentum/vol, and cyclical quarter/month features."""
+    if not all_trading_days:
+        raise RuntimeError(
+            "No trading days available from candle data. Check instrument mapping and UPSTOX_ACCESS_TOKEN."
+        )
+
     rows = []
     for dt in all_trading_days:
         above_200 = 0
@@ -492,6 +514,7 @@ def run_simulation(
                 if not realized_month_rows or realized_month_rows[-1].name < matured_dt:
                     realized_month_rows.append(regime_df.loc[matured_dt])
 
+        # 1. Daily 25% trailing stop exits
         exits_today = []
         for sym, pos in list(book.items()):
             df = enriched.get(sym)
@@ -534,6 +557,7 @@ def run_simulation(
                 "Reason": reason,
             })
 
+        # 2. Month-end rebalance
         if is_rebalance_day:
             if use_ml_regime:
                 hist_train_df = pd.DataFrame(realized_month_rows) if realized_month_rows else pd.DataFrame()
@@ -689,6 +713,7 @@ def run_simulation(
                                 "total_cost": full_cost,
                             }
 
+        # 3. Daily NAV snapshot
         held_val = 0.0
         for sym, pos in book.items():
             df = enriched.get(sym)
@@ -766,6 +791,8 @@ if __name__ == "__main__":
     universe = load_universe_from_csv(active_csv)
     token_map = map_upstox_equity_tokens(universe)
     bars = fetch_upstox_3y_candles(token_map, UPSTOX_ACCESS_TOKEN)
+    if not bars:
+        raise RuntimeError("No candle DataFrames returned from Upstox. Stopping before feature build.")
     enriched = build_features(bars)
     all_days = sorted(list(set().union(*(df.index for df in enriched.values()))))
     regime_df = build_regime_feature_table(enriched, all_days)
