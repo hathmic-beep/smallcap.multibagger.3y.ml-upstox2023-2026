@@ -1,0 +1,1 @@
+# smallcap.multibagger.3y.ml-upstox2023-2026
