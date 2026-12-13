@@ -70,11 +70,14 @@ def _extract_isin_from_key(inst_key: str) -> str:
 
 
 def _parse_year_quarter(filename: str) -> tuple[int, int] | None:
-    """Parses (year, quarter) from filenames containing YYYYQn or YYYY-Qn."""
-    m = re.search(r"(20\d{2})[-_]?Q([1-4])", filename, re.IGNORECASE)
-    if not m:
-        return None
-    return (int(m.group(1)), int(m.group(2)))
+    """Parses (year, quarter) from filenames like 2023Q3, 2023-Q3, or Q3_2023."""
+    m1 = re.search(r"(20\d{2})[-_]?Q([1-4])", filename, re.IGNORECASE)
+    if m1:
+        return (int(m1.group(1)), int(m1.group(2)))
+    m2 = re.search(r"Q([1-4])[-_]?(20\d{2})", filename, re.IGNORECASE)
+    if m2:
+        return (int(m2.group(2)), int(m2.group(1)))
+    return None
 
 
 def _quarter_sort_key(filename: str) -> tuple[int, int, str]:
@@ -197,6 +200,7 @@ def load_quarterly_universes(eq_df: pd.DataFrame) -> tuple[dict[tuple[int, int],
         for path in q_files:
             yq = _parse_year_quarter(os.path.basename(path))
             if not yq:
+                print(f"[Quarterly Universe Skip] Could not parse YYYYQn from '{os.path.basename(path)}'")
                 continue
             uni = load_universe_from_csv(path)
             tmap = map_universe_with_master(eq_df, uni)
@@ -204,19 +208,19 @@ def load_quarterly_universes(eq_df: pd.DataFrame) -> tuple[dict[tuple[int, int],
             combined_tokens.update(tmap)
             print(f"[Quarterly Universe] {yq[0]}Q{yq[1]} -> {len(tmap)} mapped symbols ({os.path.basename(path)})")
 
-    fallback_csv = None
-    if EXPLICIT_UNIVERSE_CSV and os.path.exists(EXPLICIT_UNIVERSE_CSV):
-        fallback_csv = EXPLICIT_UNIVERSE_CSV
-    elif os.path.exists(UPLOADED_UNIVERSE_CSV):
-        fallback_csv = UPLOADED_UNIVERSE_CSV
-    elif os.path.exists(LEGACY_UNIVERSE_CSV):
-        fallback_csv = LEGACY_UNIVERSE_CSV
+    if not quarterly_syms:
+        fallback_csv = None
+        if EXPLICIT_UNIVERSE_CSV and os.path.exists(EXPLICIT_UNIVERSE_CSV):
+            fallback_csv = EXPLICIT_UNIVERSE_CSV
+        elif os.path.exists(UPLOADED_UNIVERSE_CSV):
+            fallback_csv = UPLOADED_UNIVERSE_CSV
+        elif os.path.exists(LEGACY_UNIVERSE_CSV):
+            fallback_csv = LEGACY_UNIVERSE_CSV
 
-    if fallback_csv:
-        fb_uni = load_universe_from_csv(fallback_csv)
-        fb_map = map_universe_with_master(eq_df, fb_uni)
-        combined_tokens.update(fb_map)
-        if not quarterly_syms:
+        if fallback_csv:
+            fb_uni = load_universe_from_csv(fallback_csv)
+            fb_map = map_universe_with_master(eq_df, fb_uni)
+            combined_tokens.update(fb_map)
             quarterly_syms[(0, 0)] = set(fb_map.keys())
 
     if not combined_tokens:
@@ -650,6 +654,13 @@ def run_simulation(
                         "vol_20d": float(row["vol_20d"]) if pd.notna(row["vol_20d"]) else 0.35,
                         "adtv_20d": float(row["adtv_20d"]),
                     })
+
+            if use_ml_regime:
+                print(
+                    f"[Rebalance {dt_str} | {dt.year}Q{dt.quarter}] "
+                    f"Allowed={len(allowed_syms) if allowed_syms is not None else len(enriched)} | "
+                    f"Scored(>=30 req)={len(scored)} | Scale={current_scale}"
+                )
 
             if len(scored) >= 30:
                 sdf = pd.DataFrame(scored)
