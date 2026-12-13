@@ -1,0 +1,55 @@
+name: Upstox 3Y ML Smallcap Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstox_access_token:
+        description: "Upstox Access Token"
+        required: true
+        type: string
+      place_sandbox_orders:
+        description: "Send dry-run/sandbox orders (true/false)"
+        required: false
+        default: "false"
+        type: string
+      universe_csv_file:
+        description: "Repo CSV path to use (leave blank for latest quarterly CSV)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  run-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run 3Y ML & Baseline Engine
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ inputs.upstox_access_token }}
+          PLACE_SANDBOX_ORDERS: ${{ inputs.place_sandbox_orders }}
+          UNIVERSE_CSV_FILE: ${{ inputs.universe_csv_file }}
+        run: python upstox_3y_ml_engine.py
+
+      - name: Commit updated ledgers and reports
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --staged --quiet; then
+            git commit -m "Update 3Y ML & Baseline ledgers ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
+          fi
