@@ -25,6 +25,10 @@ SINGLE_STOCK_CAP = 0.06
 TRAIL_STOP_DROP = 0.25
 BREADTH_ENTRY_FLOOR = 0.40
 
+# Seasonal Window: Sell all holdings by January; buy new picks at end of March
+EXIT_ALL_MONTH = 1         # January: liquidate open holdings
+REENTRY_MONTH = 3          # March: re-enter at month-end rebalance
+
 # Walk-Forward ML Regime & Seasonality Overlay Config (Tuned Floor & Curve)
 MIN_TRAIN_MONTHS = 6       # Prior realized month-ends needed before ML weights activate
 FWD_HORIZON_DAYS = 21      # Forward trading days used to label realized historical regimes
@@ -506,7 +510,7 @@ def run_simulation(
     use_ml_regime: bool = True,
     dispatch_orders: bool = False,
 ) -> dict:
-    """Runs full 3Y simulation with quarterly small-cap constituent switching at rebalance dates."""
+    """Liquidates open positions in January and re-enters at March month-end with quarterly universes."""
     all_trading_days = sorted(list(regime_df.index))
     day_series = pd.Series(all_trading_days, index=all_trading_days)
     month_ends = set(day_series.groupby(day_series.index.to_period("M")).last().values)
@@ -562,7 +566,7 @@ def run_simulation(
                 if not realized_month_rows or realized_month_rows[-1].name < matured_dt:
                     realized_month_rows.append(regime_df.loc[matured_dt])
 
-        # 1. Daily 25% trailing stop exits
+        # 1. Daily mark-to-market, 25% trailing stop, and January full exit
         exits_today = []
         for sym, pos in list(book.items()):
             df = enriched.get(sym)
@@ -573,7 +577,12 @@ def run_simulation(
             pos["last_px"] = px
             pos["high_watermark"] = max(float(pos["high_watermark"]), px)
 
-            if px <= float(pos["high_watermark"]) * (1.0 - TRAIL_STOP_DROP):
+            if int(dt.month) == EXIT_ALL_MONTH:
+                if bool(row["circuit_lock"]):
+                    circuit_holds += 1
+                else:
+                    exits_today.append((sym, px, "January Seasonal Exit"))
+            elif px <= float(pos["high_watermark"]) * (1.0 - TRAIL_STOP_DROP):
                 if bool(row["circuit_lock"]):
                     circuit_holds += 1
                 else:
@@ -605,7 +614,7 @@ def run_simulation(
                 "Reason": reason,
             })
 
-        # 2. Month-end rebalance with quarterly constituent switching
+        # 2. Month-end regime update & end-of-March re-entry
         if is_rebalance_day:
             if use_ml_regime:
                 hist_train_df = pd.DataFrame(realized_month_rows) if realized_month_rows else pd.DataFrame()
@@ -657,61 +666,20 @@ def run_simulation(
 
             if use_ml_regime:
                 print(
-                    f"[Rebalance {dt_str} | {dt.year}Q{dt.quarter}] "
+                    f"[Rebalance {dt_str} | {dt.year}Q{dt.quarter} M{dt.month}] "
                     f"Allowed={len(allowed_syms) if allowed_syms is not None else len(enriched)} | "
-                    f"Scored(>=30 req)={len(scored)} | Scale={current_scale}"
+                    f"Scored={len(scored)} | EntryWindow={'YES' if int(dt.month) == REENTRY_MONTH else 'NO'} | "
+                    f"Scale={current_scale}"
                 )
 
-            if len(scored) >= 30:
+            # Buy only at end-of-March rebalance
+            if int(dt.month) == REENTRY_MONTH and len(scored) >= 30:
                 sdf = pd.DataFrame(scored)
                 sdf["r_mom"] = sdf["adj_mom"].rank(pct=True)
                 sdf["r_trd"] = sdf["trend_score"].rank(pct=True)
                 sdf["r_flw"] = sdf["flow_score"].rank(pct=True)
                 sdf["alpha_score"] = 0.45 * sdf["r_mom"] + 0.30 * sdf["r_trd"] + 0.25 * sdf["r_flw"]
                 sdf["rank_pct"] = sdf["alpha_score"].rank(pct=True)
-                rank_lookup = sdf.set_index("sym").to_dict("index")
-
-                for sym in list(book.keys()):
-                    pos = book[sym]
-                    meta = rank_lookup.get(sym)
-                    df = enriched.get(sym)
-                    if df is None or dt not in df.index:
-                        continue
-                    row = df.loc[dt]
-                    px = float(row["Close"])
-                    pos["last_px"] = px
-
-                    weak_rank = (meta is None) or (meta["rank_pct"] < 0.65)
-                    lost_100dma = pd.notna(row["dma_100"]) and (px < float(row["dma_100"]))
-
-                    if weak_rank and lost_100dma:
-                        if bool(row["circuit_lock"]):
-                            circuit_holds += 1
-                            continue
-                        pos = book.pop(sym)
-                        inst_key = token_map.get(sym, pos.get("instrument_key", ""))
-                        if inst_key:
-                            res = send_upstox_order_v3(UPSTOX_ACCESS_TOKEN, inst_key, "SELL", pos["shares"], dry_run=dry_run, tag=tag)
-                            order_audit.append({"Date": dt_str, "Symbol": sym, "Side": "SELL", "Shares": pos["shares"], "Audit": res})
-
-                        gross_val = pos["shares"] * px
-                        net_val = gross_val * (1.0 - EXIT_FRICTION)
-                        cash += net_val
-                        turnover += gross_val
-                        net_pnl = net_val - pos["total_cost"]
-                        mult = net_val / pos["total_cost"]
-                        closed.append({
-                            "Ticker": sym,
-                            "BuyDate": pos["buy_date"],
-                            "SellDate": dt_str,
-                            "DaysHeld": (dt - pd.to_datetime(pos["buy_date"])).days,
-                            "BuyPx": round(pos["buy_px"], 2),
-                            "SellPx": round(px, 2),
-                            "NetPnL": round(net_pnl, 2),
-                            "ReturnPct": round((mult - 1.0) * 100, 2),
-                            "Multiple": round(mult, 2),
-                            "Reason": "Rank <65% + <100DMA",
-                        })
 
                 slots_free = MAX_HOLDINGS - len(book)
                 if slots_free > 0 and breadth >= BREADTH_ENTRY_FLOOR:
