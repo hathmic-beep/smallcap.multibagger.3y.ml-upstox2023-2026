@@ -1,0 +1,28 @@
+{
+  "engine_mode": "ML_WALKFORWARD_REGIME",
+  "starting_capital": 30000000.0,
+  "test_window_start": "2023-12-11",
+  "cash_balance": 30000000.0,
+  "open_book": {},
+  "closed_trades": [],
+  "nav_history": [],
+  "order_audit": [],
+  "ml_regime_audit": [],
+  "cumulative_turnover": 0.0,
+  "circuit_holds": 0,
+  "last_run_date": null
+}
+{
+  "engine_mode": "BASELINE_RULES",
+  "starting_capital": 30000000.0,
+  "test_window_start": "2023-12-11",
+  "cash_balance": 30000000.0,
+  "open_book": {},
+  "closed_trades": [],
+  "nav_history": [],
+  "order_audit": [],
+  "ml_regime_audit": [],
+  "cumulative_turnover": 0.0,
+  "circuit_holds": 0,
+  "last_run_date": null
+}
