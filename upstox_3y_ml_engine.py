@@ -61,6 +61,14 @@ def _clean_code(val: object) -> str:
     return str(val).strip().strip('"').strip("'").upper()
 
 
+def _extract_isin_from_key(inst_key: str) -> str:
+    """Extracts trailing ISIN (e.g. INE040H01021) from keys like NSE_EQ|INE040H01021."""
+    if "|" not in inst_key:
+        return ""
+    tail = _clean_code(inst_key.split("|")[-1])
+    return tail if re.match(r"^IN[A-Z0-9]{10}$", tail) else ""
+
+
 def _quarter_sort_key(filename: str) -> tuple[int, int, str]:
     """Sorts files containing YYYYQn or YYYY-Qn chronologically."""
     m = re.search(r"(20\d{2})[-_]?Q([1-4])", filename, re.IGNORECASE)
@@ -168,10 +176,11 @@ def map_upstox_equity_tokens(universe: dict[str, list[str]]) -> dict[str, str]:
     eq_df = eq_df[mask].copy()
     eq_df["_sym_clean"] = eq_df[symbol_col].map(_clean_code)
     eq_df["_key_clean"] = eq_df[key_col].map(_clean_code)
+
     if isin_master_col:
         eq_df["_isin_clean"] = eq_df[isin_master_col].map(_clean_code)
     else:
-        eq_df["_isin_clean"] = ""
+        eq_df["_isin_clean"] = eq_df["_key_clean"].map(_extract_isin_from_key)
 
     mapping: dict[str, str] = {}
     target_syms = set(universe.get("symbols", []))
