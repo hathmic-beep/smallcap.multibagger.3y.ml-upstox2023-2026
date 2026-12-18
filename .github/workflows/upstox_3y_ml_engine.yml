@@ -17,6 +17,22 @@ on:
         required: false
         default: ""
         type: string
+      engine_mode:
+        description: "Engine mode to run"
+        required: true
+        default: "ML_REGIME_SCALED"
+        type: choice
+        options:
+          - ML_REGIME_SCALED
+          - ORIGINAL_RULES
+      freeze_on_amber:
+        description: "Freeze new entries during AMBER stress regime"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
 
 permissions:
   contents: write
@@ -42,7 +58,17 @@ jobs:
           UPSTOX_ACCESS_TOKEN: ${{ inputs.upstox_access_token }}
           PLACE_SANDBOX_ORDERS: ${{ inputs.place_sandbox_orders }}
           UNIVERSE_CSV_FILE: ${{ inputs.universe_csv_file }}
+          ENGINE_MODE: ${{ inputs.engine_mode }}
+          FREEZE_ENTRIES_ON_AMBER: ${{ inputs.freeze_on_amber }}
+          REGIME_ALARM_WEBHOOK_URL: ${{ secrets.REGIME_ALARM_WEBHOOK_URL }}
         run: python upstox_3y_ml_engine.py
+
+      - name: Print ledger comparison summary
+        run: |
+          echo "## Upstox 3Y Ledger Comparison" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          python compare_ledgers.py | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit updated ledgers and reports
         run: |
@@ -51,5 +77,6 @@ jobs:
           git add -A
           if ! git diff --staged --quiet; then
             git commit -m "Update 3Y ML & Baseline ledgers ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git pull --rebase origin main || git merge -X theirs origin/main --no-edit
             git push
           fi
