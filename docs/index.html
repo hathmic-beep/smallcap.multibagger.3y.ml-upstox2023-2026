@@ -1,236 +1,316 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Upstox 3Y ML Smallcap Engine — Upload CSV &amp; Trigger</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Upstox 3Y ML Smallcap Ledger</title>
   <style>
+    :root {
+      --bg: #f5f5f7;
+      --card: #ffffff;
+      --text: #111113;
+      --muted: #5c5f66;
+      --border: #e3e5e8;
+      --accent: #0a66c2;
+      --good: #137333;
+      --warn: #b06000;
+      --bad: #c5221f;
+    }
+    * { box-sizing: border-box; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #0f172a;
-      color: #e2e8f0;
       margin: 0;
-      padding: 2rem;
+      padding: 28px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
     }
-    .card {
-      max-width: 580px;
-      margin: 0 auto;
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 12px;
-      padding: 1.5rem;
-    }
-    .header-row {
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    .top {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
-      gap: 1rem;
-      margin-bottom: 1.1rem;
+      align-items: baseline;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
     }
-    h1 { font-size: 1.25rem; margin: 0 0 0.35rem; }
-    p.sub { color: #94a3b8; font-size: 0.9rem; margin: 0; }
-    a.nav-btn {
+    h1 { margin: 0; font-size: 24px; letter-spacing: -0.02em; }
+    h2 { margin: 28px 0 12px; font-size: 17px; }
+    .meta { color: var(--muted); font-size: 13px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .value { font-size: 19px; font-weight: 650; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .pill {
       display: inline-block;
-      padding: 0.5rem 0.85rem;
-      border-radius: 8px;
-      background: #0f172a;
-      border: 1px solid #475569;
-      color: #60a5fa;
-      text-decoration: none;
-      font-size: 0.84rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
       font-weight: 600;
+      background: #eef2f6;
+    }
+    .pill.GREEN { color: var(--good); background: #e6f4ea; }
+    .pill.AMBER { color: var(--warn); background: #fef7e0; }
+    .pill.RED { color: var(--bad); background: #fce8e6; }
+    .table-wrap {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
       white-space: nowrap;
     }
-    a.nav-btn:hover {
-      border-color: #60a5fa;
-      background: #172554;
-    }
-    label { display: block; font-size: 0.85rem; color: #cbd5e1; margin-top: 0.9rem; margin-bottom: 0.35rem; }
-    input, select {
-      width: 100%;
-      box-sizing: border-box;
-      padding: 0.65rem 0.75rem;
-      border-radius: 8px;
-      border: 1px solid #475569;
-      background: #0f172a;
-      color: #f8fafc;
-      font-size: 0.9rem;
-    }
-    button {
-      margin-top: 1.25rem;
-      width: 100%;
-      padding: 0.75rem;
-      border: none;
-      border-radius: 8px;
-      background: #2563eb;
-      color: #fff;
-      font-weight: 600;
-      font-size: 0.95rem;
-      cursor: pointer;
-    }
-    button:hover { background: #1d4ed8; }
-    .status {
-      margin-top: 1rem;
-      padding: 0.85rem;
-      border-radius: 8px;
-      background: #0f172a;
-      border: 1px solid #334155;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.82rem;
-      white-space: pre-wrap;
-      word-break: break-word;
+    th { background: #fafafa; color: var(--muted); font-weight: 600; }
+    tr:last-child td { border-bottom: none; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .pos { color: var(--good); }
+    .neg { color: var(--bad); }
+    .error {
+      background: #fce8e6;
+      color: var(--bad);
+      border: 1px solid #f6aea9;
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
     }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="header-row">
+  <div class="wrap">
+    <div class="top">
       <div>
-        <h1>Upstox 3Y ML Smallcap Engine</h1>
-        <p class="sub">Upload your new CSV to GitHub and trigger the 3Y ML + Baseline run.</p>
+        <h1>Upstox 3Y ML vs. Baseline Ledger</h1>
+        <div id="run-meta" class="meta">Loading latest ledger snapshots…</div>
       </div>
-      <a class="nav-btn" href="ledger.html">ML Ledger &amp; Analytics →</a>
+      <div id="alarm-badge" class="pill">ALARM: —</div>
     </div>
 
-    <label for="owner">GitHub Owner</label>
-    <input id="owner" type="text" value="hathmic-beep" />
+    <div id="error-box"></div>
+    <div id="kpi-grid" class="grid"></div>
 
-    <label for="repo">Repository Name</label>
-    <input id="repo" type="text" value="smallcap.multibagger.3y.ml-upstox" />
+    <h2>Strategy Diagnostics (Computed from Ledgers)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ledger</th>
+            <th class="num">Final NAV</th>
+            <th class="num">Cash</th>
+            <th class="num">Open MTM</th>
+            <th class="num">Unrealized vs Cost</th>
+            <th class="num">Closed</th>
+            <th class="num">Win Rate</th>
+            <th class="num">Profit Factor</th>
+            <th class="num">Max DD</th>
+            <th>Exit Reasons</th>
+          </tr>
+        </thead>
+        <tbody id="diag-rows"></tbody>
+      </table>
+    </div>
 
-    <label for="workflow">Workflow File</label>
-    <input id="workflow" type="text" value="upstox_3y_ml_engine.yml" />
-
-    <label for="csvFile">New CSV File (Required)</label>
-    <input id="csvFile" type="file" accept=".csv,text/csv" />
-
-    <label for="csvTargetPath">Repo File Path to Save New CSV</label>
-    <input id="csvTargetPath" type="text" value="data/active_universe.csv" />
-
-    <label for="ghPat">GitHub Fine-Grained PAT (Contents &amp; Actions: Read &amp; Write)</label>
-    <input id="ghPat" type="password" placeholder="github_pat_..." autocomplete="off" />
-
-    <label for="upstoxToken">Upstox Access Token</label>
-    <input id="upstoxToken" type="password" placeholder="Paste Upstox bearer token..." autocomplete="off" />
-
-    <label for="placeOrders">Sandbox Order Dispatch</label>
-    <select id="placeOrders">
-      <option value="false" selected>Dry Run Only (Paper Ledger Only)</option>
-      <option value="true">Send to Upstox V3 Sandbox Endpoint</option>
-    </select>
-
-    <button id="runBtn" type="button">Upload New CSV &amp; Trigger Workflow</button>
-    <div id="status" class="status">Ready.</div>
+    <h2>Open Positions</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Buy Date</th>
+            <th class="num">Shares</th>
+            <th class="num">Buy Px</th>
+            <th class="num">Last Px</th>
+            <th class="num">High Watermark</th>
+            <th class="num">Cost</th>
+            <th class="num">MTM</th>
+            <th class="num">Unrealized ₹</th>
+          </tr>
+        </thead>
+        <tbody id="positions-rows"></tbody>
+      </table>
+    </div>
   </div>
 
   <script>
-    const runBtn = document.getElementById("runBtn");
-    const statusBox = document.getElementById("status");
+    const fmtINR = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+    const fmtPct = (n) => `${Number(n || 0).toFixed(2)}%`;
 
-    function readFileAsBase64(file) {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const result = String(reader.result || "");
-          const commaIdx = result.indexOf(",");
-          resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-        };
-        reader.onerror = () => reject(reader.error || new Error("Failed to read CSV file."));
-        reader.readAsDataURL(file);
-      });
+    async function fetchJsonOptional(url) {
+      try {
+        const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
     }
 
-    async function uploadCsvToRepo(owner, repo, targetPath, file, ghPat) {
-      const cleanPath = targetPath.replace(/^\/+/, "");
-      const apiBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${cleanPath.split("/").map(encodeURIComponent).join("/")}`;
-      const headers = {
-        "Accept": "application/vnd.github+json",
-        "Authorization": `Bearer ${ghPat}`,
-        "X-GitHub-Api-Version": "2026-03-10"
-      };
+    function computeStats(label, ledger) {
+      const navHist = ledger.nav_history || [];
+      const closed = ledger.closed_trades || [];
+      const openBook = ledger.open_book || {};
 
-      let existingSha = null;
-      const checkRes = await fetch(`${apiBase}?ref=main`, { headers });
-      if (checkRes.ok) {
-        const existingJson = await checkRes.json();
-        existingSha = existingJson.sha || null;
+      const lastNav = navHist.length ? Number(navHist[navHist.length - 1].NAV) : Number(ledger.cash_balance || 0);
+      const cash = Number(ledger.cash_balance || 0);
+
+      let openMtm = 0;
+      let openCost = 0;
+      for (const p of Object.values(openBook)) {
+        openMtm += Number(p.shares || 0) * Number(p.last_px || p.buy_px || 0);
+        openCost += Number(p.total_cost ?? (Number(p.shares || 0) * Number(p.buy_px || 0)));
       }
 
-      const contentBase64 = await readFileAsBase64(file);
-      const putBody = {
-        message: `Upload new universe CSV: ${cleanPath}`,
-        content: contentBase64,
-        branch: "main"
-      };
-      if (existingSha) putBody.sha = existingSha;
-
-      const putRes = await fetch(apiBase, {
-        method: "PUT",
-        headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify(putBody)
-      });
-
-      if (!putRes.ok) {
-        const txt = await putRes.text();
-        throw new Error(`CSV upload failed (${putRes.status}): ${txt}`);
+      let winsSum = 0;
+      let lossesAbsSum = 0;
+      let winCount = 0;
+      const reasons = {};
+      for (const t of closed) {
+        const pnl = Number(t.NetPnL || 0);
+        if (pnl > 0) {
+          winsSum += pnl;
+          winCount += 1;
+        } else {
+          lossesAbsSum += Math.abs(pnl);
+        }
+        const r = t.Reason || "Unknown";
+        reasons[r] = (reasons[r] || 0) + 1;
       }
-      return cleanPath;
+
+      const winRate = closed.length ? (winCount / closed.length) * 100 : 0;
+      const profitFactor = lossesAbsSum > 0 ? winsSum / lossesAbsSum : 0;
+
+      let peak = -Infinity;
+      let maxDd = 0;
+      for (const row of navHist) {
+        const v = Number(row.NAV || 0);
+        if (v > peak) peak = v;
+        if (peak > 0) {
+          const dd = ((v - peak) / peak) * 100;
+          if (dd < maxDd) maxDd = dd;
+        }
+      }
+
+      const reasonText = Object.entries(reasons)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(" | ") || "—";
+
+      return {
+        label,
+        lastRunDate: ledger.last_run_date || (navHist.at(-1)?.Date ?? "—"),
+        lastNav,
+        cash,
+        openCount: Object.keys(openBook).length,
+        openMtm,
+        unrealizedVsCost: openMtm - openCost,
+        closedCount: closed.length,
+        winRate,
+        profitFactor,
+        maxDd,
+        reasonText,
+        lastNavRow: navHist.at(-1) || {},
+        alarmAudit: ledger.ml_regime_audit || [],
+      };
     }
 
-    runBtn.addEventListener("click", async () => {
-      const owner = document.getElementById("owner").value.trim();
-      const repo = document.getElementById("repo").value.trim();
-      const workflow = document.getElementById("workflow").value.trim();
-      const csvInput = document.getElementById("csvFile");
-      const csvTargetPath = document.getElementById("csvTargetPath").value.trim();
-      const ghPat = document.getElementById("ghPat").value.trim();
-      const upstoxToken = document.getElementById("upstoxToken").value.trim();
-      const placeOrders = document.getElementById("placeOrders").value;
+    async function main() {
+      const [ml, baseline] = await Promise.all([
+        fetchJsonOptional("./upstox_ml_ledger.json"),
+        fetchJsonOptional("./upstox_baseline_ledger.json"),
+      ]);
 
-      const file = csvInput.files && csvInput.files[0];
-      if (!owner || !repo || !workflow || !file || !csvTargetPath || !ghPat || !upstoxToken) {
-        statusBox.textContent = "Please select a CSV file and fill in Owner, Repo, Workflow, Target Path, GitHub PAT, and Upstox Token.";
+      const primary = ml || baseline;
+      if (!primary) {
+        document.getElementById("error-box").innerHTML =
+          '<div class="error">Could not load upstox_ml_ledger.json or upstox_baseline_ledger.json from repository root.</div>';
+        document.getElementById("run-meta").textContent = "Ledger files missing.";
         return;
       }
 
-      try {
-        statusBox.textContent = `Uploading '${file.name}' to ${owner}/${repo}@main:${csvTargetPath}...`;
-        const uploadedPath = await uploadCsvToRepo(owner, repo, csvTargetPath, file, ghPat);
+      const mlStats = ml ? computeStats("ML Ledger", ml) : null;
+      const baseStats = baseline ? computeStats("Baseline Ledger", baseline) : null;
+      const active = mlStats || baseStats;
 
-        statusBox.textContent = `Uploaded '${uploadedPath}'. Dispatching workflow '${workflow}'...`;
-        const dispatchUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+      const latestAlarm = (active.alarmAudit.at(-1)?.level) || active.lastNavRow.AlarmLevel || "GREEN";
+      const badge = document.getElementById("alarm-badge");
+      badge.textContent = `ALARM: ${latestAlarm}`;
+      badge.className = `pill ${latestAlarm}`;
 
-        const res = await fetch(dispatchUrl, {
-          method: "POST",
-          headers: {
-            "Accept": "application/vnd.github+json",
-            "Authorization": `Bearer ${ghPat}`,
-            "X-GitHub-Api-Version": "2026-03-10",
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            ref: "main",
-            inputs: {
-              upstox_access_token: upstoxToken,
-              place_sandbox_orders: placeOrders,
-              universe_csv_file: uploadedPath
-            }
-          })
-        });
+      document.getElementById("run-meta").textContent =
+        `Last Run: ${active.lastRunDate} · Mode: ${primary.engine_mode || "ORIGINAL_RULES"} · Open Slots: ${active.openCount}/20`;
 
-        if (res.status === 204) {
-          statusBox.innerHTML =
-            `Uploaded '${uploadedPath}' and dispatched '${workflow}' on '${owner}/${repo}@main'.\n` +
-            `Once the Actions run completes, open <a href="ledger.html" style="color:#60a5fa;">ML Ledger &amp; Analytics →</a>.`;
-          return;
-        }
+      const diffNav = mlStats && baseStats ? mlStats.lastNav - baseStats.lastNav : 0;
+      const cards = [
+        ["Active NAV", fmtINR(active.lastNav), baseStats ? `Baseline: ${fmtINR(baseStats.lastNav)}` : ""],
+        ["ML vs Baseline Δ", `${diffNav >= 0 ? "+" : ""}${fmtINR(diffNav)}`, mlStats && baseStats ? "Final NAV spread" : "Single ledger"],
+        ["Cash Balance", fmtINR(active.cash), `${active.openCount} open positions`],
+        ["Open MTM", fmtINR(active.openMtm), `Unrealized: ${fmtINR(active.unrealizedVsCost)}`],
+        ["Win Rate / PF", `${fmtPct(active.winRate)}`, `PF ${active.profitFactor.toFixed(2)} · Max DD ${fmtPct(active.maxDd)}`],
+      ];
 
-        const errText = await res.text();
-        statusBox.textContent = `CSV uploaded to '${uploadedPath}', but dispatch returned (${res.status}):\n${errText}`;
-      } catch (err) {
-        statusBox.textContent = `Error: ${err.message}`;
-      }
-    });
+      document.getElementById("kpi-grid").innerHTML = cards.map(([k, v, s]) => `
+        <div class="card">
+          <div class="label">${k}</div>
+          <div class="value">${v}</div>
+          <div class="sub">${s}</div>
+        </div>
+      `).join("");
+
+      const rows = [baseStats, mlStats].filter(Boolean);
+      document.getElementById("diag-rows").innerHTML = rows.map((r) => `
+        <tr>
+          <td><strong>${r.label}</strong> <span class="meta">(${r.lastRunDate})</span></td>
+          <td class="num">${fmtINR(r.lastNav)}</td>
+          <td class="num">${fmtINR(r.cash)}</td>
+          <td class="num">${fmtINR(r.openMtm)}</td>
+          <td class="num ${r.unrealizedVsCost >= 0 ? "pos" : "neg"}">${fmtINR(r.unrealizedVsCost)}</td>
+          <td class="num">${r.closedCount}</td>
+          <td class="num">${fmtPct(r.winRate)}</td>
+          <td class="num">${r.profitFactor.toFixed(2)}</td>
+          <td class="num neg">${fmtPct(r.maxDd)}</td>
+          <td>${r.reasonText}</td>
+        </tr>
+      `).join("");
+
+      const bookEntries = Object.entries(primary.open_book || {});
+      document.getElementById("positions-rows").innerHTML = bookEntries.length
+        ? bookEntries.map(([sym, p]) => {
+            const shares = Number(p.shares || 0);
+            const buyPx = Number(p.buy_px || 0);
+            const lastPx = Number(p.last_px || buyPx);
+            const cost = Number(p.total_cost ?? shares * buyPx);
+            const mtm = shares * lastPx;
+            const pnl = mtm - cost;
+            return `
+              <tr>
+                <td><strong>${sym}</strong></td>
+                <td>${p.buy_date || "—"}</td>
+                <td class="num">${shares.toLocaleString("en-IN")}</td>
+                <td class="num">${fmtINR(buyPx)}</td>
+                <td class="num">${fmtINR(lastPx)}</td>
+                <td class="num">${fmtINR(p.high_watermark || lastPx)}</td>
+                <td class="num">${fmtINR(cost)}</td>
+                <td class="num">${fmtINR(mtm)}</td>
+                <td class="num ${pnl >= 0 ? "pos" : "neg"}">${fmtINR(pnl)}</td>
+              </tr>
+            `;
+          }).join("")
+        : '<tr><td colspan="9">No open positions.</td></tr>';
+    }
+
+    main();
   </script>
 </body>
 </html>
