@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from regime_alarm import evaluate_regime_alarm
+
 warnings.filterwarnings("ignore")
 
 # ==========================================
@@ -19,6 +21,9 @@ warnings.filterwarnings("ignore")
 STARTING_CAPITAL = 30_000_000.0
 TEST_START_DATE = "2023-12-11"
 WARMUP_DAYS_BEFORE_START = 430
+
+ENGINE_MODE = os.getenv("ENGINE_MODE", "ORIGINAL_RULES").strip().upper()  # ORIGINAL_RULES | ML_REGIME_SCALED
+FREEZE_ENTRIES_ON_AMBER = os.getenv("FREEZE_ENTRIES_ON_AMBER", "true").lower() == "true"
 
 MAX_HOLDINGS = 20
 SINGLE_STOCK_CAP = 0.06
@@ -92,14 +97,10 @@ def load_universe_from_csv(csv_path: str) -> dict[str, list[str]]:
         or col_map.get("isin_number")
     )
 
-    symbols = []
-    isins = []
-    if sym_col:
-        symbols = [s for s in (_clean_code(v) for v in df[sym_col].dropna()) if s and s != "NAN"]
-        symbols = list(dict.fromkeys(symbols))
-    if isin_col:
-        isins = [i for i in (_clean_code(v) for v in df[isin_col].dropna()) if i and i != "NAN"]
-        isins = list(dict.fromkeys(isins))
+    symbols = [s for s in (_clean_code(v) for v in df[sym_col].dropna()) if s and s != "NAN"] if sym_col else []
+    isins = [i for i in (_clean_code(v) for v in df[isin_col].dropna()) if i and i != "NAN"] if isin_col else []
+    symbols = list(dict.fromkeys(symbols))
+    isins = list(dict.fromkeys(isins))
 
     if not symbols and not isins:
         raise ValueError(f"No Symbol or ISIN column found in '{csv_path}'. Columns: {list(df.columns)}")
@@ -142,10 +143,11 @@ def download_nse_eq_master() -> pd.DataFrame:
     eq_df = eq_df[mask].copy()
     eq_df["_sym_clean"] = eq_df[symbol_col].map(_clean_code)
     eq_df["_key_clean"] = eq_df[key_col].map(_clean_code)
-    if isin_master_col:
-        eq_df["_isin_clean"] = eq_df[isin_master_col].map(_clean_code)
-    else:
-        eq_df["_isin_clean"] = eq_df["_key_clean"].map(_extract_isin_from_key)
+    eq_df["_isin_clean"] = (
+        eq_df[isin_master_col].map(_clean_code)
+        if isin_master_col
+        else eq_df["_key_clean"].map(_extract_isin_from_key)
+    )
     return eq_df
 
 
@@ -224,27 +226,18 @@ def get_allowed_syms_for_date(
 
     target = (int(dt.year), int(dt.quarter))
     eligible = [k for k in sorted(quarterly_syms.keys()) if k <= target]
-    if eligible:
-        return quarterly_syms[eligible[-1]]
-    return quarterly_syms[sorted(quarterly_syms.keys())[0]]
+    return quarterly_syms[eligible[-1]] if eligible else quarterly_syms[sorted(quarterly_syms.keys())[0]]
 
 
 def fetch_upstox_3y_candles(token_map: dict[str, str], access_token: str) -> dict[str, pd.DataFrame]:
     if not access_token:
-        raise RuntimeError(
-            "UPSTOX_ACCESS_TOKEN is missing. Provide it via workflow_dispatch input or GitHub Secrets."
-        )
+        raise RuntimeError("UPSTOX_ACCESS_TOKEN is missing.")
 
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Accept": "application/json",
-    }
+    headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
     to_date = pd.Timestamp.utcnow().tz_localize(None).strftime("%Y-%m-%d")
-    start_ts = pd.to_datetime(TEST_START_DATE) - timedelta(days=WARMUP_DAYS_BEFORE_START)
-    from_date = start_ts.strftime("%Y-%m-%d")
+    from_date = (pd.to_datetime(TEST_START_DATE) - timedelta(days=WARMUP_DAYS_BEFORE_START)).strftime("%Y-%m-%d")
 
     candles_by_sym: dict[str, pd.DataFrame] = {}
-    sample_error = None
     short_history_count = 0
 
     for sym, inst_key in token_map.items():
@@ -253,42 +246,36 @@ def fetch_upstox_3y_candles(token_map: dict[str, str], access_token: str) -> dic
         try:
             r = requests.get(url, headers=headers, timeout=20)
             if r.status_code != 200:
-                if sample_error is None:
-                    sample_error = f"{sym} ({inst_key}) -> HTTP {r.status_code}: {r.text[:200]}"
                 continue
             raw_candles = r.json().get("data", {}).get("candles", [])
             if len(raw_candles) < 260:
                 short_history_count += 1
                 continue
 
-            rows = []
-            for c in raw_candles:
-                if len(c) >= 6:
-                    rows.append({
-                        "Date": pd.to_datetime(c[0]).tz_localize(None).normalize(),
-                        "Open": float(c[1]),
-                        "High": float(c[2]),
-                        "Low": float(c[3]),
-                        "Close": float(c[4]),
-                        "Volume": float(c[5]),
-                    })
+            rows = [
+                {
+                    "Date": pd.to_datetime(c[0]).tz_localize(None).normalize(),
+                    "Open": float(c[1]),
+                    "High": float(c[2]),
+                    "Low": float(c[3]),
+                    "Close": float(c[4]),
+                    "Volume": float(c[5]),
+                }
+                for c in raw_candles
+                if len(c) >= 6
+            ]
             df = pd.DataFrame(rows).dropna(subset=["Close", "Volume"])
             if len(df) < 260:
                 short_history_count += 1
                 continue
-            df = df.drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
-            candles_by_sym[sym] = df
-        except Exception as exc:
-            if sample_error is None:
-                sample_error = f"{sym} ({inst_key}) -> {exc}"
+            candles_by_sym[sym] = df.drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+        except Exception:
             continue
 
     print(
         f"[Upstox 3Y V3 Data] Ready={len(candles_by_sym)} | ShortHistory(<260)={short_history_count} | "
-        f"Range={from_date}..{to_date} (Test start: {TEST_START_DATE})"
+        f"Range={from_date}..{to_date}"
     )
-    if sample_error and not candles_by_sym:
-        print(f"[Upstox V3 Sample Error] {sample_error}")
     return candles_by_sym
 
 
@@ -341,7 +328,6 @@ def build_features(bars: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
         mom_12m_1m = (d["Close"].shift(21) / d["Close"].shift(252)) - 1.0
         vol_60d = d["daily_ret"].rolling(60).std() * np.sqrt(252)
         d["adj_mom"] = mom_12m_1m / vol_60d.replace(0, np.nan)
-
         d["trend_score"] = (d["Close"] > d["dma_50"]).astype(float).rolling(126).mean()
 
         up_vol = np.where(d["Close"] > d["Close"].shift(1), d["Volume"], 0.0)
@@ -365,14 +351,12 @@ def build_breadth_table(
     all_trading_days: list[pd.Timestamp],
 ) -> pd.DataFrame:
     if not all_trading_days:
-        raise RuntimeError(
-            "No trading days available from candle data. Check instrument mapping and UPSTOX_ACCESS_TOKEN."
-        )
+        raise RuntimeError("No trading days available from candle data.")
 
     rows = []
     for dt in all_trading_days:
-        above_200 = 0
-        elig_200 = 0
+        above_200 = above_50 = elig_200 = elig_50 = 0
+        vols, turnovers, ranges = [], [], []
         for df in enriched.values():
             if dt not in df.index:
                 continue
@@ -381,16 +365,72 @@ def build_breadth_table(
                 elig_200 += 1
                 if row["Close"] > row["dma_200"]:
                     above_200 += 1
+            if pd.notna(row["dma_50"]):
+                elig_50 += 1
+                if row["Close"] > row["dma_50"]:
+                    above_50 += 1
+            if pd.notna(row["vol_20d"]):
+                vols.append(float(row["vol_20d"]))
+            if pd.notna(row["adtv_20d"]):
+                turnovers.append(float(row["adtv_20d"]))
+            if row["Close"] > 0:
+                ranges.append(float((row["High"] - row["Low"]) / row["Close"]))
 
-        breadth_200 = (above_200 / elig_200) if elig_200 > 0 else 0.0
         rows.append({
             "Date": dt,
-            "breadth_200": breadth_200,
+            "breadth_200": (above_200 / elig_200) if elig_200 > 0 else 0.0,
+            "breadth_50": (above_50 / elig_50) if elig_50 > 0 else 0.0,
+            "median_vol_20d": float(np.median(vols)) if vols else 0.30,
+            "median_adtv_20d": float(np.median(turnovers)) if turnovers else 0.0,
+            "median_range_pct": float(np.median(ranges)) if ranges else 0.02,
             "quarter": int(dt.quarter),
             "month": int(dt.month),
         })
 
-    return pd.DataFrame(rows).sort_values("Date").set_index("Date")
+    bdf = pd.DataFrame(rows).sort_values("Date").set_index("Date")
+    bdf["idx_proxy"] = (1.0 + bdf["breadth_200"].diff().fillna(0.0) * 0.15).cumprod() * 100.0
+    bdf["idx_dma_50"] = bdf["idx_proxy"].rolling(50, min_periods=20).mean()
+    bdf["idx_dma_200"] = bdf["idx_proxy"].rolling(200, min_periods=60).mean()
+    bdf["adtv_chg_20d"] = bdf["median_adtv_20d"].pct_change(20).fillna(0.0)
+    return bdf
+
+
+def compute_walkforward_ml_probs(breadth_df: pd.DataFrame, horizon: int = 21) -> pd.Series:
+    """Walk-forward probability that breadth_200 is higher/non-collapsing over horizon days."""
+    idx = breadth_df.index
+    b = breadth_df["breadth_200"].astype(float)
+    b50 = breadth_df["breadth_50"].astype(float)
+    vol = breadth_df["median_vol_20d"].astype(float)
+    rng = breadth_df["median_range_pct"].astype(float)
+
+    # Heuristic fallback probability if sklearn isn't installed or sample is short
+    fallback = (0.55 * (b / 0.60).clip(0, 1) + 0.30 * (b50 / 0.60).clip(0, 1) + 0.15 * (0.35 / vol.clip(lower=0.15)).clip(0, 1)).clip(0.05, 0.95)
+    try:
+        from sklearn.linear_model import LogisticRegression
+    except Exception:
+        return pd.Series(fallback, index=idx)
+
+    X = np.column_stack([
+        b.values,
+        (b - b.rolling(20).mean().bfill()).values,
+        (b50 - b).values,
+        vol.values,
+        rng.values,
+    ])
+    y = (b.shift(-horizon) >= (b - 0.03)).astype(int).values
+    probs = pd.Series(fallback.values, index=idx, dtype=float)
+
+    min_train = 180
+    for i in range(min_train, len(idx) - horizon):
+        train_X = X[: i - horizon]
+        train_y = y[: i - horizon]
+        if len(np.unique(train_y)) < 2:
+            continue
+        clf = LogisticRegression(max_iter=200)
+        clf.fit(train_X, train_y)
+        probs.iloc[i] = float(clf.predict_proba(X[i : i + 1])[0, 1])
+
+    return probs.clip(0.05, 0.95)
 
 
 def run_simulation(
@@ -399,10 +439,12 @@ def run_simulation(
     breadth_df: pd.DataFrame,
     quarterly_syms: dict[tuple[int, int], set[str]] | None = None,
     dispatch_orders: bool = False,
+    mode: str = ENGINE_MODE,
 ) -> dict:
     all_trading_days = sorted(list(breadth_df.index))
     day_series = pd.Series(all_trading_days, index=all_trading_days)
     month_ends = set(day_series.groupby(day_series.index.to_period("M")).last().values)
+    ml_probs = compute_walkforward_ml_probs(breadth_df)
 
     test_start_ts = pd.to_datetime(TEST_START_DATE)
     eligible_days = [dt for dt in all_trading_days if dt >= test_start_ts]
@@ -412,6 +454,7 @@ def run_simulation(
     closed: list[dict] = []
     nav_hist: list[dict] = []
     order_audit: list[dict] = []
+    alarm_audit: list[dict] = []
     turnover = 0.0
     circuit_holds = 0
 
@@ -423,6 +466,35 @@ def run_simulation(
         is_rebalance_day = dt in month_ends
         r_row = breadth_df.loc[dt]
         breadth = float(r_row["breadth_200"])
+        prob_up = float(ml_probs.loc[dt])
+
+        alarm = evaluate_regime_alarm(
+            date_str=dt_str,
+            breadth_200=breadth,
+            breadth_50=float(r_row["breadth_50"]),
+            median_vol_20d=float(r_row["median_vol_20d"]),
+            adtv_chg_20d=float(r_row["adtv_chg_20d"]),
+            idx_above_200dma=bool(pd.notna(r_row["idx_dma_200"]) and r_row["idx_proxy"] > r_row["idx_dma_200"]),
+        )
+        if alarm["level"] != "GREEN":
+            alarm_audit.append(alarm)
+
+        if mode == "ORIGINAL_RULES":
+            ml_prob_out = 1.0
+            exposure_scale = 1.0
+            entries_allowed = breadth >= BREADTH_ENTRY_FLOOR
+        else:
+            ml_prob_out = round(prob_up, 4)
+            base_scale = float(np.clip((prob_up - 0.35) / 0.45, 0.25, 1.0))
+            if alarm["level"] == "RED":
+                exposure_scale = 0.0
+                entries_allowed = False
+            elif alarm["level"] == "AMBER":
+                exposure_scale = 0.5
+                entries_allowed = not FREEZE_ENTRIES_ON_AMBER
+            else:
+                exposure_scale = round(base_scale, 3)
+                entries_allowed = breadth >= BREADTH_ENTRY_FLOOR
 
         # 1. Daily 25% trailing stop exits
         exits_today = []
@@ -552,7 +624,7 @@ def run_simulation(
                         })
 
                 slots_free = MAX_HOLDINGS - len(book)
-                if slots_free > 0 and breadth >= BREADTH_ENTRY_FLOOR:
+                if slots_free > 0 and entries_allowed:
                     entries = sdf[
                         (~sdf["sym"].isin(book.keys()))
                         & (sdf["rank_pct"] >= 0.85)
@@ -570,12 +642,12 @@ def run_simulation(
                         inv_vol = 1.0 / entries["vol_20d"].clip(lower=0.15)
                         weights = inv_vol / inv_vol.sum()
 
-                        for idx, row_pick in entries.iterrows():
+                        for pick_idx, row_pick in entries.iterrows():
                             sym = row_pick["sym"]
                             px = row_pick["px"]
                             alloc = min(
-                                total_nav * SINGLE_STOCK_CAP,
-                                cash * float(weights.loc[idx]),
+                                total_nav * SINGLE_STOCK_CAP * exposure_scale,
+                                cash * float(weights.loc[pick_idx]),
                                 row_pick["adtv_20d"] * 0.03,
                             )
                             if alloc < 50_000 or cash < alloc:
@@ -622,12 +694,13 @@ def run_simulation(
             "Invested": round(held_val, 2),
             "Positions": len(book),
             "BreadthPct": round(breadth * 100, 2),
-            "MLProbUp21d": 1.0,
-            "ExposureScale": 1.0,
+            "AlarmLevel": alarm["level"],
+            "MLProbUp21d": ml_prob_out,
+            "ExposureScale": exposure_scale,
         })
 
     return {
-        "engine_mode": "ORIGINAL_RULES",
+        "engine_mode": mode,
         "starting_capital": STARTING_CAPITAL,
         "test_window_start": TEST_START_DATE,
         "cash_balance": round(cash, 2),
@@ -635,36 +708,42 @@ def run_simulation(
         "closed_trades": closed,
         "nav_history": nav_hist,
         "order_audit": order_audit,
-        "ml_regime_audit": [],
+        "ml_regime_audit": alarm_audit,
         "cumulative_turnover": round(turnover, 2),
         "circuit_holds": circuit_holds,
         "last_run_date": nav_hist[-1]["Date"] if nav_hist else None,
     }
 
 
-def save_and_export(ledger: dict) -> None:
+def save_and_export(ml_ledger: dict, baseline_ledger: dict | None = None) -> None:
     with open(ML_LEDGER_FILE, "w", encoding="utf-8") as fh:
-        json.dump(ledger, fh, indent=2)
-    with open(BASELINE_LEDGER_FILE, "w", encoding="utf-8") as fh:
-        json.dump(ledger, fh, indent=2)
+        json.dump(ml_ledger, fh, indent=2)
 
-    nav_df = pd.DataFrame(ledger["nav_history"])
-    nav_df.to_csv(os.path.join(REPORT_DIR, "upstox_ml_nav_history.csv"), index=False)
-    nav_df.to_csv(os.path.join(REPORT_DIR, "upstox_baseline_nav_history.csv"), index=False)
+    ml_nav = pd.DataFrame(ml_ledger["nav_history"])
+    ml_nav.to_csv(os.path.join(REPORT_DIR, "upstox_ml_nav_history.csv"), index=False)
 
-    if ledger.get("closed_trades"):
-        pd.DataFrame(ledger["closed_trades"]).to_csv(
+    if baseline_ledger is not None:
+        with open(BASELINE_LEDGER_FILE, "w", encoding="utf-8") as fh:
+            json.dump(baseline_ledger, fh, indent=2)
+        base_nav = pd.DataFrame(baseline_ledger["nav_history"])
+        base_nav.to_csv(os.path.join(REPORT_DIR, "upstox_baseline_nav_history.csv"), index=False)
+        comp = ml_nav[["Date", "NAV", "BreadthPct", "AlarmLevel", "MLProbUp21d", "ExposureScale"]].rename(
+            columns={"NAV": "ML_NAV"}
+        )
+        comp = comp.merge(base_nav[["Date", "NAV"]].rename(columns={"NAV": "Baseline_NAV"}), on="Date", how="left")
+        comp["Diff_INR"] = (comp["ML_NAV"] - comp["Baseline_NAV"]).round(2)
+        comp.to_csv(os.path.join(REPORT_DIR, "ml_vs_baseline_comparison.csv"), index=False)
+    else:
+        ml_nav.to_csv(os.path.join(REPORT_DIR, "upstox_baseline_nav_history.csv"), index=False)
+
+    if ml_ledger.get("closed_trades"):
+        pd.DataFrame(ml_ledger["closed_trades"]).to_csv(
             os.path.join(REPORT_DIR, "upstox_ml_closed_trades.csv"), index=False
         )
 
-    comp = nav_df[["Date", "NAV", "BreadthPct"]].rename(columns={"NAV": "ML_NAV"})
-    comp["Baseline_NAV"] = comp["ML_NAV"]
-    comp["Diff_INR"] = 0.0
-    comp.to_csv(os.path.join(REPORT_DIR, "ml_vs_baseline_comparison.csv"), index=False)
-
     print(
-        f"[Summary] Window: {nav_df['Date'].iloc[0]}..{nav_df['Date'].iloc[-1]} | "
-        f"Final NAV: ₹{float(nav_df['NAV'].iloc[-1]):,.2f}"
+        f"[Summary] Mode={ml_ledger['engine_mode']} | Window: {ml_nav['Date'].iloc[0]}..{ml_nav['Date'].iloc[-1]} | "
+        f"Final NAV: ₹{float(ml_nav['NAV'].iloc[-1]):,.2f}"
     )
 
 
@@ -679,6 +758,15 @@ if __name__ == "__main__":
     all_days = sorted(list(set().union(*(df.index for df in enriched.values()))))
     breadth_df = build_breadth_table(enriched, all_days)
 
-    ledger = run_simulation(enriched, token_map, breadth_df, quarterly_syms=quarterly_syms, dispatch_orders=True)
-    save_and_export(ledger)
+    baseline_ledger = run_simulation(
+        enriched, token_map, breadth_df, quarterly_syms=quarterly_syms, dispatch_orders=False, mode="ORIGINAL_RULES"
+    )
+    ml_ledger = (
+        baseline_ledger
+        if ENGINE_MODE == "ORIGINAL_RULES"
+        else run_simulation(
+            enriched, token_map, breadth_df, quarterly_syms=quarterly_syms, dispatch_orders=True, mode="ML_REGIME_SCALED"
+        )
+    )
+    save_and_export(ml_ledger, baseline_ledger=baseline_ledger)
     print(f"[Done] Completed in {time.time() - t0:.1f}s.")
